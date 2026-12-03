@@ -13,7 +13,7 @@ function hash(password,salt){
  if(!pepper){pepper=Utilities.getUuid()+Utilities.getUuid();p.setProperty('WF_PEPPER',pepper)}
  return Utilities.computeHmacSha256Signature(salt+':'+password,pepper).map(b=>('0'+(b&255).toString(16)).slice(-2)).join('');
 }
-function doGet(){return json({ok:true,service:'WordFlow',version:'4.5',ai:true})}
+function doGet(){return json({ok:true,service:'WordFlow',version:'4.6',ai:true})}
 function readState(row){
  const first=String(row[3]||'');
  if(!first.startsWith('WF_CHUNKS:'))return JSON.parse(first);
@@ -64,6 +64,17 @@ function doPost(e){
 }
 
 // AI handler — authentication and quota checked before calling BotHub.
+function parseStudyResponse(raw, task){
+ let clean=String(raw||'').trim().replace(/^\s*```(?:json)?\s*/i,'').replace(/\s*```\s*$/,'');
+ try{return {data:JSON.parse(clean),partial:false}}catch(e){}
+ if(!['prepare','normalize','enrich'].includes(task))throw Error('Invalid JSON');
+ let start=clean.search(/"items"\s*:\s*\[/);if(start<0)throw Error('Missing items array');
+ start=clean.indexOf('[',start)+1;let items=[],depth=0,quoted=false,escaped=false,begin=-1;
+ for(let i=start;i<clean.length;i++){let c=clean[i];if(quoted){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c==='"')quoted=false;continue}
+ if(c==='"'){quoted=true;continue}if(c==='{'){if(depth===0)begin=i;depth++}else if(c==='}'&&depth>0){depth--;if(depth===0){try{let x=JSON.parse(clean.slice(begin,i+1));if(x&&typeof x==='object')items.push(x)}catch(e){}}}else if(c===']'&&depth===0)break}
+ if(!items.length)throw Error('No complete JSON items');return {data:{items},partial:true}
+}
+
 function wordflowAI(req) {
   const username = String(req.username || '').trim().toLowerCase();
   const password = String(req.password || '');
@@ -92,10 +103,10 @@ function wordflowAI(req) {
     if (!Object.prototype.hasOwnProperty.call(tasks,task)) return json({ok:false,error:'Неизвестное задание'});
     payload=JSON.stringify(req.input||{});
     if(payload.length>(task==='enrich'||task==='normalize'||task==='prepare'?24000:task==='import'?4500:1600))return json({ok:false,error:'Слишком длинный запрос. Раздели список на части.'});
-    const digest=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,username+':v45:'+task+':'+payload);
+    const digest=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,username+':v46:'+task+':'+payload);
     cacheKey='wfai:'+Utilities.base64EncodeWebSafe(digest);
     let hit=null;try{hit=CacheService.getScriptCache().get(cacheKey)}catch(e){console.warn('AI cache read skipped')}
-    if(hit)return json({ok:true,result:JSON.parse(hit),cached:true});
+    if(hit){try{return json({ok:true,result:JSON.parse(hit),cached:true})}catch(e){}}
     const day=Utilities.formatDate(new Date(),'UTC','yyyy-MM-dd');
     const last=props.getProperty('WF_AI_DAY');
     let count=last===day?Number(props.getProperty('WF_AI_COUNT')||0):0;
@@ -109,16 +120,16 @@ function wordflowAI(req) {
   }catch(e){console.error('AI preparation: '+e.name);return json({ok:false,error:'Не удалось подготовить запрос ИИ: '+e.name})}
   finally{if(lock.hasLock())lock.releaseLock()}
   try{
-    const r=UrlFetchApp.fetch('https://openai.bothub.ru/v1/chat/completions',{method:'post',contentType:'application/json',headers:{Authorization:'Bearer '+req._wf.api},payload:JSON.stringify({model:req._wf.model,messages:[{role:'system',content:req._wf.instruction},{role:'user',content:payload}],max_tokens:task==='enrich'?5500:task==='normalize'?5500:task==='prepare'?3500:task==='import'?2500:600,temperature:0.2}),muteHttpExceptions:true});
+    const started=Date.now();const r=UrlFetchApp.fetch('https://openai.bothub.ru/v1/chat/completions',{method:'post',contentType:'application/json',headers:{Authorization:'Bearer '+req._wf.api},payload:JSON.stringify({model:req._wf.model,messages:[{role:'system',content:req._wf.instruction},{role:'user',content:payload}],max_tokens:task==='enrich'?5500:task==='normalize'?5500:task==='prepare'?3500:task==='import'?2500:600,temperature:0.1,response_format:{type:'json_object'}}),muteHttpExceptions:true});
     if(r.getResponseCode()!==200)return json({ok:false,error:'BotHub HTTP '+r.getResponseCode()+'. Проверь баланс, ключ и модель.'});
     const reply=JSON.parse(r.getContentText());
     const raw=String(reply.choices[0].message.content||'').trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
-    const result=JSON.parse(raw);
+    const parsed=parseStudyResponse(raw,task);const result=parsed.data;
     if((task==='prepare'||task==='normalize'||task==='enrich') && !Array.isArray(result.items))throw Error('format');
     if(task==='check' && (typeof result.correct!=='boolean'||typeof result.explanation!=='string'))throw Error('format');
     if(task==='import' && typeof result.text!=='string')throw Error('format');
     if((task==='hint'||task==='context')&&typeof result.hint!=='string')throw Error('format');
-    try{CacheService.getScriptCache().put(cacheKey,JSON.stringify(result),21600)}catch(e){console.warn('AI cache write skipped')}
-    return json({ok:true,result});
-  }catch(e){console.error('AI response: '+e.name);return json({ok:false,error:'Ошибка ответа ИИ: '+e.name+'. Попробуй ещё раз.'})}
+    try{if(!parsed.partial)CacheService.getScriptCache().put(cacheKey,JSON.stringify(result),21600)}catch(e){console.warn('AI cache write skipped')}
+    return json({ok:true,result,meta:{model:String(reply.model||req._wf.model),ms:Date.now()-started,partial:parsed.partial,finish:String(reply.choices[0].finish_reason||''),tokens:Number(reply.usage?.total_tokens||0)}});
+  }catch(e){console.error('AI response: '+e.name);return json({ok:false,error:'Ошибка ответа '+req._wf.model+': '+e.name+' · '+String(e.message||'').slice(0,100)})}
 }
